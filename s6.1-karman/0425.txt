@@ -1,0 +1,30 @@
+System Context & Objective:
+你现在是一位顶级的期权量化系统架构师。我的目标是针对 [中证1000期权或其他标的] 构建一套基于 卡尔曼滤波（Kalman Filter）平滑 SSVI 参数 的高频波动率曲面套利回测引擎。
+回测数据频率为 [根文件夹中已经清洗好的output文件夹中30s同时刻截面数据，必须包含 Bid/Ask 价格]，绝对禁止使用分钟 OHLC 数据以避免微观结构失真。
+
+Core Logic & Algorithm Pipeline:
+请使用 Python 开发，并严格遵循以下“理论基准生成”与“套利信号剥离”的事件驱动（Event-Driven）流水线：
+    
+    阶段 1：横截面瞬时拟合（The Observation）在每一个时间戳 $t$，读取期权盘口的 Bid1/Ask1 价格（必须使用越过价差的买卖价，禁止使用 Mid-price）。
+        对全期限、全行权价活跃合约进行横截面非线性拟合，求解出一组瞬时的 SSVI 参数 $\mathbf{Z}_t = [a_{obs}, b_{obs}, \rho_{obs}, m_{obs}, \sigma_{obs}]^T$。
+        约束条件：损失函数必须包含针对蝶式套利和日历套利的强力惩罚项（Penalty）；必须按 Vega 或价差的倒数加权，剔除挂单量为 0 的异常节点。
+    
+    阶段 2：卡尔曼滤波平滑（The State Estimation）引入一维（或多维解耦）的卡尔曼滤波器，追踪真实的 SSVI 状态参数 $\mathbf{X}_t$。
+        预测步 (Predict)：假设状态转移矩阵 $\mathbf{F}$ 为单位矩阵（平稳游走假设），预测先验状态 $\mathbf{\hat{X}}_{t|t-1}$。
+        动态更新 (Update)：结合 $t$ 时刻的观测值 $\mathbf{Z}_t$ 计算卡尔曼增益 $K$。若瞬时盘口买卖价差极大或出现穿仓，动态调高观测噪声 $\mathbf{R}$，促使系统降低对当前噪音的信任。
+        输出基准：得到后验平滑参数 $\mathbf{\hat{X}}_{t|t}$。
+    
+    阶段 3：套利信号发生器与五大维度交易执行使用平滑后的 $\mathbf{\hat{X}}_{t|t}$ 重建一条平滑、无套利的理论基准曲面。计算 $t$ 时刻各合约实际 IV 与理论基准 IV 的残差，并计算滚动 Z-Score 以触发信号（要求 Z-Score > 2.0 或 < -2.0）。
+    请实现以下五种交易模块的独立类（Class）或函数：
+        Level（水平）交易：追踪 $\alpha$ 或 $a$ 参数异动，构建并交易 Delta-neutral Straddle。
+        Skewness（偏度）交易：追踪 $\rho$ 参数异动，构建并交易 OTM Risk Reversal。
+        Kurtosis（峰度）交易：追踪 $\gamma$ 或 $b$ 异动，构建并交易 OTM Butterfly。
+        Term Structure（期限结构）交易：追踪不同到期日 $\theta$ 的相对斜率，构建并交易 Calendar Spread。
+        Mispricing（瞬时错误定价）：针对脱离基准曲面且绝对残差能覆盖 Bid-Ask Spread 的单一异常合约，进行高频吃单并底层现货 Delta 对冲。
+        
+    阶段 4：防未来函数回测引擎要求必须是基于逐行处理流数据（Stream Processing）的事件循环，不能一次性向量化计算全序列（禁止 DataFrame 一把梭）。
+        买入（多头）必须按该时刻真实的 Ask1 成交，卖出（空头）必须按真实的 Bid1 成交。
+        模拟 Delta 对冲时，必须计入底层标的资产交易的摩擦成本（滑点与手续费假设与s6.0相同）。
+        
+        Output Request:请先写出整体的回测框架伪代码（Class 结构设计），然后再重点给出卡尔曼滤波器类（KalmanFilterSSVI）的实现代码以及信号评估触发器的逻辑代码。
+        提供一个可运行的、带有一小部分模拟样本数据的测试脚本，输出包含时间戳、触发信号类型、买卖点位及虚拟收益的 DataFrame 日志。

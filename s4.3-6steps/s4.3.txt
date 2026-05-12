@@ -1,0 +1,242 @@
+你是一个期权量化策略开发助手。以下是当前策略的完整信号筛选逻辑，请严格按照此框架实现。
+
+════════════════════════════════════════════════════════
+策略概述
+════════════════════════════════════════════════════════
+
+标的：中证1000指数期权（MO）
+结构：近远月同行权价同类型期权的日历价差（IV Ratio 均值回归）
+信号：近远月 ATM 隐含波动率之比（IV Ratio）偏离历史滚动均值时开仓
+方向：
+  sell_near → 近月 IV 相对远月偏高（z > 0），卖近买远
+  buy_near  → 近月 IV 相对远月偏低（z < 0），买近卖远
+期权类型：Call 和 Put 独立处理，逻辑对称但参数分开
+
+════════════════════════════════════════════════════════
+第一层：基础信号（已有）
+════════════════════════════════════════════════════════
+
+【IV Ratio 计算】
+- 筛选 K/F 在 [0.95, 1.05] 范围内的 ATM 期权
+- 对近月（exp_slot=1）和远月（exp_slot=2）分别取 ATM IV 中位数
+- iv_ratio = iv_m1 / iv_m0（远月 / 近月）
+- 对 Call 和 Put 分别独立计算
+
+【z-score 计算（待条件均值修正，见第三层）】
+- 基础版本：
+    shifted = iv_ratio.shift(1)
+    roll_mean = shifted.rolling(ROLLING_WIN, min_periods=MIN_PERIODS).mean()
+    roll_std  = shifted.rolling(ROLLING_WIN, min_periods=MIN_PERIODS).std()
+    z = (iv_ratio - roll_mean) / roll_std
+- MIN_PERIODS = ROLLING_WIN，必须满窗口才触发信号
+
+【开仓方向判断】
+- z > +eff_sigma → sell_near
+- z < -eff_sigma → buy_near
+
+【平仓信号】
+- 用当前时刻的滚动均值和方差（非开仓时锁定值）：
+    z_exit = (iv_ratio_now - roll_mean_now) / roll_std_now
+- |z_exit| <= EXIT_ZSCORE 时平仓
+
+════════════════════════════════════════════════════════
+第二层：VoV Regime（已有，基于 RV）
+════════════════════════════════════════════════════════
+
+【计算方式】
+- 用标的资产分钟收益率计算滚动已实现波动率（RV）
+- 在 RV 序列上再做滚动标准差，得到 Vol of Vol（VoV）
+- 对 VoV 序列做历史分位数分档：
+    LOW  → VoV ≤ 33.3 分位
+    MID  → 33.3 < VoV < 66.6 分位
+    HIGH → VoV ≥ 66.6 分位
+- 所有计算用 shift(1) 避免未来函数
+
+【回答的问题】
+均值回归假设是否成立？RV 本身不稳定时，
+历史滚动均值失去代表性，整个策略的理论基础变弱。
+
+【对策略的影响】
+- LOW  Regime：sigma_mult=0.8（放宽阈值），win_mult=1.0
+- MID  Regime：sigma_mult=1.0，win_mult=1.0
+- HIGH Regime：sigma_mult=1.0，win_mult=0.3（缩短有效窗口，
+               让均值更快跟上结构变化）
+
+════════════════════════════════════════════════════════
+第三层：条件均值修正（新增）
+════════════════════════════════════════════════════════
+
+【回答的问题】
+z-score 的基准是否有偏？高 IV 环境下 IV Ratio的正常值本身就更高，用全局混合均值会产生系统性偏误。
+
+【计算方式】
+- 取近月 ATM IV 的滚动水平，分为三档：
+    low_bucket  → ATM IV ≤ 历史 33 分位
+    mid_bucket  → 历史 33~66 分位
+    high_bucket → ATM IV ≥ 历史 66 分位
+- 在每个分档内独立维护 iv_ratio 的滚动均值和方差
+- 开仓时用当前所在分档的均值和方差计算 z_conditional
+- z_conditional 替代原始 z_base 作为信号强度
+
+【注意】
+- Call 和 Put 分别独立做分档
+- 分档边界用 shift(1) 的历史分位数，不用实时数据
+
+════════════════════════════════════════════════════════
+第四层：VRP 方向加权（新增）
+════════════════════════════════════════════════════════
+
+【回答的问题】
+信号方向是否有绝对定价基础？近月 IV 相对偏高，
+但绝对上也贵吗？VRP 提供相对信号之外的绝对锚点。
+
+【计算方式】
+- VRP = ATM IV_near - RV_short
+    其中 RV_short = 近 30 日分钟收益率滚动标准差 × sqrt(240)
+- 对 VRP 序列做滚动历史分位数（窗口 = ROLLING_WIN）
+- vrp_pct ∈ [0, 1]，越高代表近月 IV 绝对上越贵
+- 所有计算用 shift(1)
+
+【对 sell_near 的加权】
+vrp_weight = 0.5 + vrp_pct
+→ vrp_pct=0.8 时 weight=1.3（溢价高位，方向有支撑）
+→ vrp_pct=0.2 时 weight=0.7（溢价低位，方向无绝对依据）
+
+【对 buy_near 的加权】
+vrp_weight = 1.5 - vrp_pct
+→ vrp_pct=0.2 时 weight=1.3（溢价低位，近月 IV 确实便宜）
+→ vrp_pct=0.8 时 weight=0.7（溢价高位，买近月 IV 逆势）
+
+【Call 和 Put 分别计算各自的 VRP】
+- Call VRP = Call ATM IV_near - RV_short
+- Put  VRP = Put  ATM IV_near - RV_short
+
+════════════════════════════════════════════════════════
+第五层：PCR 方向加权（新增）
+════════════════════════════════════════════════════════
+
+【回答的问题】
+当前成交动量方向是否支持 IV 回归？
+动量还在加强偏离时不做，动量已消退时才做。
+
+【计算方式】
+- pcr_near = 近月 Put 成交量（bid1_volume）/ 近月 Call 成交量
+- 对 pcr_near 做滚动中位数平滑（窗口 240 分钟）
+- 再对平滑后的 PCR 做滚动历史分位数
+- pcr_pct ∈ [0, 1]，越高代表 Put 越活跃（市场偏空）
+- 所有计算用 shift(1)
+
+【逻辑核心】
+均值回归需要推动偏离的动量消退，而非持续加强：
+- 信号方向和当前成交动量方向相反 → 动量消退 → 确认
+- 信号方向和当前成交动量方向相同 → 动量加强 → 风险
+
+【四种组合的具体加权】
+
+Call sell_near（押注近月 Call IV 回落）：
+  需要 Call 动量弱 → PCR 高时确认
+  pcr_weight = 0.5 + pcr_pct
+
+Call buy_near（押注近月 Call IV 回升）：
+  需要 Call 动量强 → PCR 低时确认
+  pcr_weight = 1.5 - pcr_pct
+
+Put sell_near（押注近月 Put IV 回落）：
+  需要 Put 动量弱 → PCR 低时确认
+  pcr_weight = 1.5 - pcr_pct
+
+Put buy_near（押注近月 Put IV 回升）：
+  需要 Put 动量强 → PCR 高时确认
+  pcr_weight = 0.5 + pcr_pct
+
+【特殊硬过滤】
+buy_near Put + pcr_pct > 0.7 + vrp_pct < 0.3：
+  → Put 大量成交但 Put IV 还低，IV 即将被买盘推高
+  → 此时 buy_near Put 方向可能是错的，直接跳过（continue）
+
+════════════════════════════════════════════════════════
+第六层：IV Ratio 斜率速度（新增）
+════════════════════════════════════════════════════════
+
+【回答的问题】
+偏离是否已经见顶/见底？偏离还在扩大时进场
+是追偏离，偏离开始收窄时才是真正的均值回归入场点。
+
+【计算方式】
+ratio_velocity = iv_ratio.diff(N)，N 建议 5~10 分钟
+用 shift(1) 避免未来函数
+
+【确认逻辑】
+sell_near（z > 0，ratio 高）：
+  ratio_velocity < 0 → 偏离已在收窄 → 确认
+  ratio_velocity > 0 → 偏离还在扩大 → 等待
+
+buy_near（z < 0，ratio 低）：
+  ratio_velocity > 0 → 偏离已在收窄 → 确认
+  ratio_velocity < 0 → 偏离还在扩大 → 等待
+
+【实现方式】
+作为软加权而非硬过滤：
+  vel_sign_correct = (direction=='sell_near' and velocity<0) or
+                     (direction=='buy_near'  and velocity>0)
+  velocity_weight = 1.2 if vel_sign_correct else 0.8
+
+════════════════════════════════════════════════════════
+综合评分与仓位决定
+════════════════════════════════════════════════════════
+
+【composite_score 计算】
+composite_score = (
+    min(abs(z_conditional) / eff_sigma, 2.0) / 2.0  # 信号强度，上限2σ
+    × vrp_weight        # VRP 绝对定价支撑
+    × pcr_weight        # 成交动量方向
+    × velocity_weight   # 斜率拐点确认
+)
+
+【仓位决定】
+- composite_score 影响开仓手数（在资金约束内）
+- 不作为 pass/fail 硬断路器（除特殊硬过滤外）
+- 低分信号开小仓，高分信号开满仓
+- 符合"取量不取质"原则：信号不减少，权重差异化
+
+════════════════════════════════════════════════════════
+各层级回答的问题汇总
+════════════════════════════════════════════════════════
+
+层级          回答的问题                    影响位置
+─────────────────────────────────────────────────────
+VoV Regime    均值回归假设是否成立           入场阈值 + 窗口
+条件均值      z-score 基准是否有偏           信号计算本身
+VRP 分位数    方向是否有绝对定价支撑         composite_score 加权
+PCR 分位数    成交动量是否支持回归           composite_score 加权
+斜率速度      偏离是否已到拐点               composite_score 加权
+
+════════════════════════════════════════════════════════
+已有功能保留（不修改）
+════════════════════════════════════════════════════════
+
+- Delta 差值过滤（DELTA_DIFF_MAX）
+- Theta 持仓时限（THETA_MAX_HOLD_MINUTES）
+- SVI 曲面残差对齐（SSVI_MODE = confirm）
+- 流动性惩罚分档（SPREAD_TIER1/2，需修复 bug：0.800→0.005）
+- 强平窗口（FORCE_CLOSE_DAYS）
+- 冷却队列（COOLDOWN_MIN）
+- MAX_POSITIONS 资金约束
+
+════════════════════════════════════════════════════════
+参数化要求
+════════════════════════════════════════════════════════
+
+所有新增参数集中在参数配置区，包括：
+  IV_LEVEL_LOW_PCT    = 33.3   # IV 水平分档低分位
+  IV_LEVEL_HIGH_PCT   = 66.6   # IV 水平分档高分位
+  VRP_WINDOW          = 1200   # VRP 滚动窗口
+  VRP_HIGH_THR        = 0.6    # sell_near 加权起点
+  VRP_LOW_THR         = 0.4    # buy_near 加权起点
+  PCR_SMOOTH_WIN      = 240    # PCR 平滑窗口
+  PCR_RANK_WIN        = 1200   # PCR 分位数窗口
+  VELOCITY_WIN        = 5      # 斜率速度差分窗口
+  VELOCITY_WEIGHT_POS = 1.2    # 速度方向正确时的权重
+  VELOCITY_WEIGHT_NEG = 0.8    # 速度方向相反时的权重
+
+调参无需修改代码逻辑，仅修改参数区。

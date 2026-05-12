@@ -1,0 +1,253 @@
+1. Optional Structural Arbitrage: trading iv ~ future RV opinion; 
+2. short put: support position -- going down to this strike price and couldn't be lower anymore
+
+
+----------------------------------------------------------------------
+04/08 wed 
+1.如果高频数据下t日的每一分钟用的参照曲面截面都是前一日收盘后的拟合，会不会有信息滞后的情况?
+
+k=ln(K/F) 的坐标轴平移了3-4%。直接比较同一K的IV毫无意义。正确的处理是参数化层面的连续性，而非价格层面,T-1曲面是参数基准，T日实时曲面是信号来源，跳空只影响绝对价格，不影响参数的可比性。
+# T-1收盘拟合SSVI参数
+params_T1 = fit_ssvi(M0_data_T1, M1_data_T1)
+# 提取的是 (rho, eta, gamma) 这三个无量纲参数
+# 这三个参数是相对F的曲面形状，不是绝对价格水平
+
+# T日开盘后，用当前数据（5分钟稳定后）拟合
+params_T0_live = fit_ssvi(M0_data_now, M1_data_now)
+
+# 信号来自参数空间的偏离，而非价格空间
+z_eta = (params_T0_live['eta'] - params_T1['eta']) / rolling_std('eta')
+
+
+2.一共只有400天的数据参数信息用60天参照是不是太无效了? [对于历史数据不能无条件使用， EWMA + conditional regime]
+# EWMA参数基准（half-life=15天，等效约21天数据但更重视近期）
+eta_ref = ewma(eta_history, halflife=15)
+eta_std = ewma_std(eta_history, halflife=15)
+
+# Regime条件化：按当日已实现波动率分层
+rv_today = realized_vol(last_30min)
+rv_percentile = percentile_rank(rv_today, rv_history)
+
+if rv_percentile > 0.75:
+    # 高vol日：用历史高vol日的参数分布
+    eta_ref, eta_std = params_in_high_vol_days
+else:
+    eta_ref, eta_std = params_in_normal_days
+
+
+3. 赞同用ssvi构建有套利约束的曲面，可以尝试leave one ，但如你所说每一分钟的曲面状态本身如果是这些点拟合的话，这就是未来信息，richness整体不可信。
+质疑合理。修改为lag5，
+# 用 t-Δt（5分钟前）的曲面参数来评估 t 时刻的点
+params_ref = fit_ssvi(data_at_t_minus_5min)    # 无未来信息
+richness_K = iv_market(K, t) - svi_iv(params_ref, log(K/F_t), T)
+这完全没有当期截面污染，代价是滞后5分钟。对于日历策略（持仓周期以天计），5分钟滞后完全可以接受。
+
+
+4.不赞同目前对于跳空状态你给出的解决方案，跳空的场景可能发生在尚未开仓和已经开仓的时候，此时做标记重构曲面是否只对开仓信号有影响，
+如果完全重构，如何联系之前的时间和未来的时间，已经开仓的信号怎么办，你需要写更详细的思路而非只写暂停or重构曲面按钮。
+质疑合理。跳空-价格连续被切断但时间连续保持；
+    - 跳空检测层 （判断跳空的状态）
+    def detect_jump(spot_now, spot_prev, window_min=5):
+    ret = (spot_now - spot_prev) / spot_prev
+    is_jump = abs(ret) >= 0.025
+    jump_dir = 1 if ret > 0 else -1   # 方向
+    jump_size = abs(ret)
+    return is_jump, jump_dir, jump_size
+
+    - 参数的t-1延续
+    # 跳空日的参数历史记录方式
+    # 记录的是跳空前（close_T-1）和跳空后稳定（T+30min）两个时间点的参数
+    param_history.append({
+        'date': today,
+        'pre_jump': params_at_close_T1,
+        'post_jump': params_at_T_plus_30min,
+        'jump_size': jump_size,
+        'jump_dir': jump_dir
+    })
+
+    # 在构建参数z-score时，对跳空日的权重进行调整
+    # 如果jump_size > 0.03，该日参数被标记为regime_change
+    # 对后续的ewma计算，regime_change日的权重加倍（因为它携带更多信息）
+
+    - 已开仓信号的状态重新计算
+    #每个持仓都有开仓时记录的 (richness_at_open, surface_params_at_open, strike, maturity)。跳空后需要做的是在新曲面上重新评估当前持仓的richness：
+    
+    class Position:
+    def __init__(self, K, maturity, richness_open, params_open, lots):
+        self.K = K
+        self.maturity = maturity
+        self.richness_open = richness_open    # 开仓时的定价偏差
+        self.params_open = params_open        # 开仓时的曲面参数
+        self.lots = lots
+        self.status = 'active'
+
+    def evaluate_after_jump(position, new_params, new_spot, T):
+        # 用新曲面重新计算该行权价的公允IV
+        k = log(position.K / new_spot)
+        iv_fair_new = ssvi_predict(new_params, k, T)
+        iv_market_now = get_market_iv(position.K, position.maturity)
+        
+        # 新的richness
+        richness_now = iv_market_now - iv_fair_new
+        
+        # 三种情形：
+        if richness_now > 0.005:
+            # 仍然偏贵：持仓逻辑依然成立，hold
+            return 'hold', richness_now
+        
+        elif richness_now < -0.005:
+            # 跳空后该行权价反而变便宜（可能spot移动导致该strike变成深度OTM）
+            # 持仓原始理由消失，止损出场
+            return 'exit_logic_invalid', richness_now
+        
+        else:
+            # richness接近0：模糊区，按时间加权衰减判断
+            time_held = now - position.open_time
+            if time_held < timedelta(hours=2):
+                return 'hold_with_monitor', richness_now
+            else:
+                return 'exit_time_decay', richness_now
+
+    - 新开仓信号的冷却处理
+    def new_signal_filter(jump_size, minutes_since_jump):
+    # 冷却窗口长度与跳空幅度正相关
+    cooldown = 30 + (jump_size / 0.025) * 30   # 基础30分钟，每额外1%加30分钟
+    
+    if minutes_since_jump < cooldown:
+        return 'blocked'
+    
+    # 冷却后：要求richness高于正常阈值的1.5倍才入场
+    # 因为跳空后曲面不稳定，需要更大的安全边际
+    adjusted_threshold = normal_threshold * 1.5
+    return 'active_with_higher_bar', adjusted_threshold
+
+
+5. 如果曲面发生结构性扭曲，就需要判断这是偏离趋势的套利机会（反向见顶）还是新趋势的开始，而非用rmse阈值完全打死。
+
+RMSE高时恰好是richness最大的时候，也是潜在盈利最大的时候，一刀切掉是把alpha和noise一起丢弃。区分noise型高RMSE和结构性高RMSE，核心判断标准是来源的可解释性：
+
+    def classify_high_rmse(slice_data, params, T):
+        # 计算每个点的残差
+        residuals = {K: iv_market[K] - ssvi_iv(params, log(K/F), T) 
+                    for K in slice_data}
+        
+        # 特征1：高RMSE来自单点还是系统性
+        n_outlier = sum(1 for r in residuals.values() if abs(r) > 0.02)
+        is_single_point = (n_outlier == 1)
+        
+        # 特征2：高残差点的成交量
+        outlier_K = max(residuals, key=lambda k: abs(residuals[k]))
+        volume_outlier = get_volume(outlier_K)
+        volume_atm = get_volume(atm_K)
+        volume_ratio = volume_outlier / volume_atm
+        
+        # 特征3：残差的持续性（连续几分钟都高）
+        persistence = consecutive_high_rmse_minutes
+        
+        # 分类逻辑
+        if is_single_point and volume_ratio < 0.1 and persistence < 2:
+            return 'noise'   # 单点、低量、不持续 → 噪声
+        
+        elif not is_single_point and persistence >= 3:
+            return 'structural'   # 多点、持续 → 结构性扭曲
+        
+        elif persistence >= 5 and all_residuals_same_sign:
+            return 'regime_shift'   # 持续且同向 → 可能是新趋势开始
+
+6.但套利与均值回归的信号逻辑是“高波环境下潜在盈利更大，越偏离越有盈利空间”，
+所以你需要思考如何从数学和市场角度找到不同环境下“有利可图和最大回撤控制“平衡，告诉我你认为的解决方案。richness越大，期望盈利越大，但潜在亏损也越大。这不是一个线性关系，需要用Kelly准则的变体来确定仓位：
+
+最优仓位 = (edge / odds) × 风险承受度 （edge大-- 仓位小？）
+
+edge = richness（偏贵程度，正的期望回报）
+odds = 偏差进一步扩大的历史概率（adverse move distribution）
+
+def optimal_position_size(richness, historical_adverse_moves, risk_budget):
+    # 历史上richness达到当前水平时，在平仓前最大曾扩大多少
+    adverse_distribution = historical_adverse_moves[
+        historical_adverse_moves['richness_at_entry'].between(
+            richness * 0.8, richness * 1.2)
+    ]['max_adverse_move']
+    
+    # 95th percentile的最大不利变动作为风险单位
+    var_95 = adverse_distribution.quantile(0.95)
+    
+    # 仓位 = 风险预算 / 每手风险
+    lots = risk_budget / (var_95 * contract_mult)
+    
+    # 但要限制最大仓位（避免过度集中）
+    lots = min(lots, max_lots)
+    return lots
+
+def classify_distortion(richness_series, vol_regime, recent_news_flag):
+    # 判断标准一：扭曲方向与市场趋势方向是否一致
+    # 今天市场大涨，call wing被推高 → 与趋势一致 → 可能是新趋势
+    market_trend_dir = sign(daily_return)
+    distortion_dir = sign(richness_call_wing - richness_put_wing)
+    trend_consistent = (market_trend_dir == distortion_dir)
+    
+    # 判断标准二：扭曲的幅度是否超过历史3 sigma
+    z_richness = (richness - mean_richness) / std_richness
+    extreme = (z_richness > 3)
+    
+    # 判断标准三：M0和M1的扭曲是否同步
+    m0_m1_synchronized = (sign(richness_M0) == sign(richness_M1))
+    
+    if extreme and not trend_consistent and m0_m1_synchronized:
+        return 'mean_reversion_opportunity'  # 极端且逆势 → 套利
+    
+    elif trend_consistent and not extreme:
+        return 'potential_new_trend'   # 温和且顺势 → 观望
+    
+    elif extreme and trend_consistent:
+        return 'momentum_overshoot'    # 极端且顺势 → 最危险，减仓
+
+5.主线在做期限结构套利，那么ssvi的参数历史应该重点关注哪些部分，不会让套利策略miss a lot or lose a lot。
+
+隐含远期方差（Forward Variance）
+σ²_fwd(T₀,T₁) = [θ(T₁)·T₁ - θ(T₀)·T₀] / (T₁ - T₀)；  θ(T) = ATM_IV² × T（ATM总方差）。
+σ²_fwd 是市场对T₀到T₁之间这段时间的已实现波动率预期。历史上这个值的分布很稳定，异常偏高或偏低都是日历价差的直接入场信号：
+
+ρ的期限结构差异
+标准SSVI假设ρ跨期限共享，但实际上M0和M1的skew可以不同（特别是M0临近到期时），分别拟合会发现：
+rho_M0 = fit_ssvi_M0()['rho']
+rho_M1 = fit_ssvi_M1()['rho']
+skew_spread = rho_M0 - rho_M1
+skew_spread 的历史均值通常接近0（两个月份的偏度应该相近）。如果M0的ρ明显比M1更负（put skew更陡），说明近期下跌保护需求异常集中在近月，这是市场对短期风险高度警惕的信号。
+如今天图1中M0的put wing高于M1同等moneyness的情况。
+
+
+Miss a lot 的风险点：已知的宏观事件日期（区分风险溢价还是定价错误）
+如果T₀到T₁之间有已知事件（宏观数据发布、政策会议），σ²_fwd会系统性偏高，但这不是套利机会，而是定价合理的风险溢价。如果不区分，会在正确的时候卖出错误的合约：
+python# 在事件日前，σ²_fwd偏高是正常的，不应触发卖信号
+known_events = load_economic_calendar()
+days_to_event = min(e - today for e in known_events if T0 < e < T1)
+
+if days_to_event < n :
+    # 事件窗口内，σ²_fwd的历史参照要切换到历史事件前的条件分布
+    z_fwd = (fwd_var - event_conditional_mean) / event_conditional_std
+
+Lose a lot 的风险点：θ倒挂时的Greeks爆炸
+当日历价差持仓遇到跳空（如今天），M0的gamma急剧膨胀（9天到期），而M1的gamma相对稳定。净gamma敞口可能在几分钟内从接近零变成极度负gamma（如果做空M0）。
+最大回撤控制的核心参数不是richness，而是净gamma敞口的VaR：
+pythondef calendar_position_risk(m0_position, m1_position, spot, vol):
+    gamma_m0 = greeks(m0_position)['gamma']
+    gamma_m1 = greeks(m1_position)['gamma']
+    net_gamma = gamma_m0 * m0_lots + gamma_m1 * m1_lots
+    
+    # 在1σ日内波动下的gamma PnL（= 最大日内亏损估计）
+    daily_move = spot * vol / sqrt(252)
+    gamma_pnl_1sigma = 0.5 * net_gamma * daily_move**2 * contract_mult
+    
+    # 如果净gamma PnL的亏损超过风险预算，减仓
+    if gamma_pnl_1sigma < -risk_budget_per_position:
+        reduce_m0_lots()
+
+
+
+
+6.以上三图是mo期权一天三个时间点的t报价图，这一天市场受夜间利好消息影响高开，请你解读时间逻辑上这三张图市场所呈现的信息与隐含的意义。
+
+
+
+

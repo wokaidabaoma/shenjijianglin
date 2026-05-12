@@ -1,0 +1,132 @@
+低频（1min/5min）策略Outline
+策略名称：SSVI-KF 波动率曲面套利 v6.2（低频版）
+目标合约：MO 中证1000指数期权
+信号频率：1min快照 / 5min快照（自适应触发）
+
+
+模块一：数据层
+数据源：原始30s快照
+采样：
+  - 从每个[t, t+60s)区间内取最后一个有效快照（不聚合OHLC）
+  - 触发条件（满足任一即触发新的曲面计算）：
+      (a) 距上次计算超过T_max（1min模式=60s, 5min模式=300s）
+      (b) |ΔF/F| > 0.15%（标的价格变动触发）
+      (c) 出现crossed market（bid > ask）→ 标记spread_noisy=True并跳过
+
+输入字段：snap_time, securityCode, call_put, strike_price,
+          bid1, ask1, bid1_volume, F, T_year, exp_slot
+输出字段（计算添加）：log_k = log(K/F), iv = BS_implied(mid,F,K,T,r),
+                      vega, delta（用解析BS公式实时计算，不依赖外部字段）
+
+
+模块二：曲面拟合层（SVI-KF）
+SVI拟合：
+  - 优化器：L-BFGS-B + 解析Jacobian（替代Nelder-Mead）
+  - 热启动：上一时刻KF平滑值作为初始点（同现有设计）
+  - 自适应更新：
+      KF innovation norm < ε_skip(=1e-4) → 跳过re-fit，用KF预测值
+      spread_noisy=True → R放大（同现有），但不跳过fit
+  - 惩罚项：Butterfly + Calendar（同现有参数，LAMBDA值可在1min版本适当降低）
+
+KF设计改动：
+  - Q矩阵改为非均匀对角：
+      Q = diag([1e-5, 1e-6, 5e-6, 1e-6, 1e-6])
+      （a参数游走最快，b和sigma较慢）
+  - 增加自适应Q：当连续3次innovation > 3σ时，Q临时放大5倍（允许快速追踪跳空）
+  - 5min版本Q进一步放大5倍（因为观测间隔更长）
+
+
+模块三：信号生成层
+信号类型（与现有5类保持，调整Z阈值方案）：
+
+共同修改：
+  Z_ENTRY改为自适应：
+    Z_threshold = Z_BASE * (1 + 0.5 * VIX_percentile_rank)
+    其中VIX_percentile_rank = 近期ATM IV在过去60交易日中的分位数
+  Z_EXIT = 0.3（低频下信号持续时间更长，设低一点让均值回归充分发挥）
+
+Level（a参数）：
+  窗口从60改为30（1min模式下30个快照=30min，5min模式=150min）
+  触发：|innov_a / rolling_std(innov_a)| > Z_threshold
+  交易：ATM Straddle，买卖用ask/bid穿越
+
+Skewness（ρ参数）：
+  同Level，窗口=30
+  交易：OTM Risk Reversal（log_k ≈ ±0.05）
+
+Kurtosis（b参数）：
+  同Level，窗口=30
+  交易：OTM Butterfly（ATM x2 vs Wings x1）
+  注意：5min版本中Butterfly的时间价值衰减影响变大，要加入T_year > 15/365的限制
+
+TermStructure：
+  slope_history窗口从60改为20（低频下样本密度低）
+  使用θ(T)斜率的Z-score，同现有逻辑
+
+Mispricing（IV残差）：
+  Z_window = 60（1min模式=60min，5min模式=300min）
+  新增：同合约同方向持仓数上限N_max_per_contract（研究模式=无限，执行模式=3）
+  新增：residual half-life filter（AR(1)拟合，只在β̂ < 0.9时开仓）
+模块四：执行与Greeks Rebalancing层
+开仓执行：
+  买用ask1，卖用bid1（同现有）
+  新增：对冲腿选择（纯期权模式）
+    → 计算全组合净Delta
+    → 从当前快照中筛选候选对冲合约：
+         |iv_act - iv_th| / iv_th < 0.3（定价合理）
+         (ask1-bid1)/mid < SPREAD_WIDE_THR
+         不在当前持仓列表中
+         T_year > 3/365（不接近到期）
+    → 选delta符号方向正确、bid-ask最窄的合约
+    → 用最小数量期权将净Delta调整至 |net_delta| < 0.05
+
+定期Rebalancing（不是每分钟，而是事件触发）：
+  触发条件：|net_delta| > 0.1，或距上次rebalancing > 30min
+  执行：同上对冲合约选择逻辑，增量调整，不全部平仓重开
+
+平仓：
+  z_exit触发：使用bid1/ask1当时价格
+  force_close：到期前5个交易日强平（同现有）
+  新增：Stop-loss：单仓亏损 > 入场名义价值5% → 强平
+模块五：风控层
+仓位限制：
+  MAX_POSITIONS = 40（低频版因持仓时间更长，上限降低）
+  N_max_per_contract = 3（执行模式）/ 无限（研究模式）
+  MONTHLY_LOSS_LIMIT = 0.15（同现有）
+
+开仓冷却（改动）：
+  跳空后冷却改为：|gap| > 2% → 冷却20min，|gap| > 1% → 冷却10min
+
+保证金计算修正：
+  cap_needed = sum(leg['px'] for leg in legs) * CONTRACT_MULT * MARGIN_RATIO + comm
+  （原来错误地使用了max_leg_px，应改为所有腿的总价值之和）
+模块六：工程加速层（M2专用）
+逐日流式处理：
+  不全量concat，按trade_date逐日读取parquet
+  KF状态在日间持久化（pickle序列化），日内重载
+
+并行化：
+  按到期月分组，每个exp_slot独立进程（2个进程对应slot 1/2）
+  使用multiprocessing.Pool(processes=4)（保留4核给系统）
+
+SVI优化器：
+  换L-BFGS-B + 解析Jacobian
+  自适应跳过：innovation norm < 1e-4时跳过re-fit
+
+数据预处理：
+  在进入主循环前，预计算每个快照的log_k, iv, vega, delta
+  存为float32 numpy array（节省内存50%）
+  从parquet读取时直接过滤snap_quality=='ok'和exp_slot in [1,2]
+模块七：研究/执行模式切换
+pythonRESEARCH_MODE = True  # True: 信号研究，False: 实盘执行
+
+# 研究模式下的差异：
+# - N_max_per_contract = inf（无限制）
+# - 不执行Greeks rebalancing，只记录信号
+# - 输出IC表格：(signal_z, T_after_min, IV_change) 的相关性矩阵
+# - 输出half-life估计：各合约AR(1) beta分布
+
+# 执行模式下：
+# - N_max_per_contract = 3
+# - 完整Greeks rebalancing
+# - 完整风控检查

@@ -1,0 +1,103 @@
+# ══════════════════════════════════════════════════════════════
+#  ██  参数配置区  ██  所有参数集中在此，调参无需修改代码逻辑
+# ══════════════════════════════════════════════════════════════
+
+BASE_DIR = Path(__file__).parent
+DATA_DIR = BASE_DIR.parent / 'mo_greeks_minute'
+
+# ── 信号核心 ──────────────────────────────────────────────────
+ROLLING_WIN          = 1200       # 基础滚动窗口（分钟），约10交易日
+MIN_PERIODS          = 100        # 滚动统计最小样本数
+ENTRY_SIGMA_LIST     = [2.0, 2.5, 3.0]   # 多σ扫描列表
+EXIT_ZSCORE          = 0.3        # 信号平仓阈值（基于开仓时均值/标准差）
+
+# ── ATM 筛选 ──────────────────────────────────────────────────
+KS_LO                = 0.95       # 行权价/标的 下限
+KS_HI                = 1.05       # 行权价/标的 上限
+
+# ── 执行价格 ──────────────────────────────────────────────────
+TICK_SIZE            = 0.2        # 最小变动价位（点）
+CONTRACT_MULT        = 100        # 合约乘数（元/点）
+
+# ── 流动性惩罚分档阈值 ────────────────────────────────────────
+# 价差流动性假设： sp = (ask - bid) / mid  （spread)
+SPREAD_TIER1         = 0.005      # spread ≤ 0.5%  → +1 tick
+SPREAD_TIER2         = 0.015      # spread ≤ 1.5%  → +2 tick；>1.5% → +3 tick
+
+# ── 流动性 & 交割约束 ─────────────────────────────────────────
+MIN_VOLUME_M0        = 1000       # M+0 前日成交量门槛（手）
+NO_OPEN_DAYS         = 7          # 交割前 N 交易日禁止开仓
+FORCE_CLOSE_DAYS     = 3          # 交割前 N 交易日触发强平
+FORCE_CLOSE_HOUR     = 14         # 强平起始小时
+FORCE_CLOSE_MIN      = 1          # 强平起始分钟
+
+# ── 仓位 & 成本 ───────────────────────────────────────────────
+MAX_POSITIONS        = 10         # 最大同时持仓数（辅助安全阀，None=不限）
+COMMISSION_PER_LEG   = 15         # 元/手/侧（每笔4侧=60元）
+
+# ── 资金管理 ──────────────────────────────────────────────────
+INITIAL_CAPITAL      = 2_000_000 # 初始资金（元），建议设为历史峰值的1.5~2倍
+MARGIN_RATIO         = 0.5        # 卖出期权保证金折扣（日历价差对冲优惠）
+COOLDOWN_MIN         = 30         # 卖出权利金冷却时间（分钟），0=不冷却
+
+# ── ① Delta 差值过滤（新增）─────────────────────────────────
+# 开仓时 |delta_m1 - delta_m0| 超过此值则跳过
+# 设为 None 禁用；推荐值 0.05~0.15
+DELTA_DIFF_MAX       = 0.1        # None = 禁用
+
+# ── ② Theta 持仓时限（新增）─────────────────────────────────
+# 对指定方向设置最大持仓分钟数（超时强平）
+# THETA_MAX_HOLD_DIR: 'sell_near' | 'buy_near' | None（两个方向都约束）
+# 'buy_near' = 买近月卖远月（净 Theta 为负，时间流逝不利）
+# 设 THETA_MAX_HOLD_MINUTES = None 禁用此约束
+THETA_MAX_HOLD_DIR     = 'buy_near'   # 受 Theta 时限约束的方向
+THETA_MAX_HOLD_MINUTES = 7200          # 最大持仓分钟数（7200min=30交易日），None=禁用
+
+# ── ③ 市场 Regime 分档（新增）───────────────────────────────
+# Vol of Vol：先计算过去 REGIME_WINDOW 分钟的实现波动率（realized_vol），
+# 再对 realized_vol 做 VOV_WINDOW 的滚动标准差（vol of vol）
+# 全量 vov 序列的分位数用于划分 LOW / MID / HIGH 三档
+
+REGIME_ENABLED        = True       # False = 完全禁用 regime 过滤
+
+REGIME_WINDOW         = 240        # 计算实现波动率的回溯分钟数（1交易日）
+VOV_WINDOW            = 1200       # 计算 vol of vol 的滚动窗口（分钟，约5交易日）
+
+REGIME_VOV_LOW_PCT    = 33.3         # vov ≤ 此百分位 → LOW  regime
+REGIME_VOV_HIGH_PCT   = 66.6         # vov ≥ 此百分位 → HIGH regime
+
+# 各 regime 下的参数调整（dict key 对应 sigma in ENTRY_SIGMA_LIST 或 'all'）
+# sigma_mult：开仓 z-score 阈值乘数（>1提高开仓门槛）
+# win_mult：滚动窗口倍数（>1使用更长历史，使均值/方差更稳定）
+# open_allowed：是否允许开仓（bool）
+# direction_block：屏蔽特定方向 'sell_near'|'buy_near'|None（不屏蔽）
+REGIME_LOW = {
+    'sigma_mult':      0.8,         # 低波动：正常门槛
+    'win_mult':        1.0,         # 低波动：用更长窗口（稳定估计）
+    'open_allowed':    True,
+    'direction_block': None,        # 两方向均允许
+}
+REGIME_MID = {
+    'sigma_mult':      1.0,         # 中等波动：正常
+    'win_mult':        1.0,
+    'open_allowed':    True,
+    'direction_block': None,
+}
+REGIME_HIGH = {
+    'sigma_mult':      1.0,         # 高波动：考虑是否提高门槛
+    'win_mult':        0.3,         # 高波动：用更短窗口（适应快速变化）
+    'open_allowed':    True,        # 仍允许开仓，但门槛更高
+    'direction_block': None,        # 如设 'sell_near' 则高波动期屏蔽该方向
+}
+
+
+================================================================================
+ Backtest 3.1 对比摘要  |  20260320_092450
+ Delta≤0.1  Thetabuy_near≤7200min  Regime=True  MAX_POS=10  初始=200万
+================================================================================
+     σ      笔数         净利(元)      胜率   Sharpe        最大回撤        峰值占用     年化(峰)   Δskip   Rskip
+--------------------------------------------------------------------------------
+   2.0σ    1339      685,720  78.5%    9.684     -18,280     426,780     97.1%    9046       0
+   2.5σ     838      477,400  79.2%    8.657     -18,300     426,780     67.6%    5545       0
+   3.0σ     548      316,000  77.6%    7.815     -21,020     429,950     44.4%    2854       0
+================================================================================

@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""
+Backtest 3.1 — IV Ratio 均值回归 | 完整参数化版
+================================================================
+继承 S2.3 全部逻辑，新增以下功能（全部参数化，调参无需改代码）：
+
+  【新增①】开仓 Delta 差值过滤
+    - 开仓时计算 |delta_m1 - delta_m0|
+    - 超过 DELTA_DIFF_MAX 则跳过本笔
+    - 设为 None 可禁用此过滤
+
+  【新增②】buy_near（short far）方向 Theta 持仓时限
+      sell_near = 卖近月/买远月
+    - THETA_MAX_HOLD_DIR：指定哪个方向受持仓时限约束
+      默认 'buy_near'（卖近月/买远月，持有是负 Theta 方向）
+    - THETA_MAX_HOLD_MINUTES：超过此分钟数强制平仓
+    - 设为 None 禁用此约束
+
+  【新增③】市场 Regime 分档（Vol of Vol）
+    - 每分钟计算过去 REGIME_WINDOW 分钟内 index_close 的
+      实现波动率（分钟收益率标准差 × sqrt(240)）
+    - 再对该波动率序列做滚动标准差（vol of vol），
+      用于衡量波动率本身是否稳定
+    - 根据分位数将市场分为三档：
+        LOW  (vov ≤ REGIME_VOV_LOW_PCT 分位)   → 低波动，稳定
+        MID  (介于 LOW 和 HIGH 之间)            → 中等
+        HIGH (vov ≥ REGIME_VOV_HIGH_PCT 分位)   → 高波动，不稳定
+    - 各档可独立设置：
+        REGIME_SIGMA_MULT：开仓 z-score 阈值乘数（>1=提高门槛）
+        REGIME_WIN_MULT：滚动窗口倍数（自适应窗口长度）
+        REGIME_OPEN_ALLOWED：是否允许开仓（True/False）
+    - 以上所有参数均在参数配置区，直接修改即可
+
+  【输出管理】
+    - 每次运行自动创建按时间戳命名的输出目录
+    - 所有输出文件（CSV、PNG）均附带时间戳前缀
+    - 目录名格式：run_YYYYMMDD_HHMMSS/
+
+继承 S2.3 的全部功能：
+    - 资金管理：权利金+保证金×折扣，资金上限约束开仓
+    - 卖出权利金冷却队列（COOLDOWN_MIN 分钟）
+    - 流动性惩罚函数（spread 分档 1-3 tick）
+    - MAX_POSITIONS 仓位数量辅助上限
+    - 多σ并行扫描，各自独立账户
+    - 时序合规：shift(1)+rolling 无未来函数，t<7 禁仓期
+"""
+
+from __future__ import annotations
+
+import glob
+import sys
+import warnings
+from bisect import bisect_right
+from collections import deque
+from datetime import datetime
+from pathlib import Path
+
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.dates as mdates
+import matplotlib.gridspec as gridspec
+import matplotlib.patches as mpatches
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+
+warnings.filterwarnings('ignore')
+plt.rcParams['font.family'] = ['STHeiti', 'PingFang HK', 'Heiti TC', 'sans-serif']
+plt.rcParams['axes.unicode_minus'] = False
+
+# ══════════════════════════════════════════════════════════════
+#  ██  参数配置区  ██  所有参数集中在此，调参无需修改代码逻辑
+# ══════════════════════════════════════════════════════════════
+
+BASE_DIR = Path(__file__).parent
+DATA_DIR = BASE_DIR.parent / 'mo_greeks_minute'
+
+# ── 信号核心 ──────────────────────────────────────────────────
+ROLLING_WIN          = 2400       # 基础滚动窗口（分钟），约10交易日
+MIN_PERIODS          = 100        # 滚动统计最小样本数
+ENTRY_SIGMA_LIST     = [2.0, 2.5, 3.0]   # 多σ扫描列表
+EXIT_ZSCORE          = 0.3        # 信号平仓阈值（基于开仓时均值/标准差）
+
+# ── ATM 筛选 ──────────────────────────────────────────────────
+KS_LO                = 0.95       # 行权价/标的 下限
+KS_HI                = 1.05       # 行权价/标的 上限
+
+# ── 执行价格 ──────────────────────────────────────────────────
+TICK_SIZE            = 0.2        # 最小变动价位（点）
+CONTRACT_MULT        = 100        # 合约乘数（元/点）
+
+# ── 流动性惩罚分档阈值 ────────────────────────────────────────
+SPREAD_TIER1         = 0.005      # spread ≤ 0.5%  → +1 tick
+SPREAD_TIER2         = 0.015      # spread ≤ 1.5%  → +2 tick；>1.5% → +3 tick
+
+# ── 流动性 & 交割约束 ─────────────────────────────────────────
+MIN_VOLUME_M0        = 1000       # M+0 前日成交量门槛（手）
+NO_OPEN_DAYS         = 7          # 交割前 N 交易日禁止开仓
+FORCE_CLOSE_DAYS     = 5          # 交割前 N 交易日触发强平
+FORCE_CLOSE_HOUR     = 14         # 强平起始小时
+FORCE_CLOSE_MIN      = 1          # 强平起始分钟
+
+# ── 仓位 & 成本 ───────────────────────────────────────────────
+MAX_POSITIONS        = 10         # 最大同时持仓数（辅助安全阀，None=不限）
+COMMISSION_PER_LEG   = 15         # 元/手/侧（每笔4侧=60元）
+
+# ── 资金管理 ──────────────────────────────────────────────────
+INITIAL_CAPITAL      = 2_000_000 # 初始资金（元），建议设为历史峰值的1.5~2倍
+MARGIN_RATIO         = 0.5        # 卖出期权保证金折扣（日历价差对冲优惠）
+COOLDOWN_MIN         = 30         # 卖出权利金冷却时间（分钟），0=不冷却
+
+# ── ① Delta 差值过滤（新增）─────────────────────────────────
+# 开仓时 |delta_m1 - delta_m0| 超过此值则跳过
+# 设为 None 禁用；推荐值 0.05~0.15
+DELTA_DIFF_MAX       = 0.1        # None = 禁用
+
+# ── ② Theta 持仓时限（新增）─────────────────────────────────
+# 对指定方向设置最大持仓分钟数（超时强平）
+# THETA_MAX_HOLD_DIR: 'sell_near' | 'buy_near' | None（两个方向都约束）
+# 'buy_near' = 买近月卖远月（净 Theta 为负，时间流逝不利）
+# 设 THETA_MAX_HOLD_MINUTES = None 禁用此约束
+THETA_MAX_HOLD_DIR     = 'buy_near'   # 受 Theta 时限约束的方向
+THETA_MAX_HOLD_MINUTES = 7200          # 最大持仓分钟数（7200min=30交易日），None=禁用
+
+# ── ③ 市场 Regime 分档（新增）───────────────────────────────
+# Vol of Vol：先计算过去 REGIME_WINDOW 分钟的实现波动率（realized_vol），
+# 再对 realized_vol 做 VOV_WINDOW 的滚动标准差（vol of vol）
+# 全量 vov 序列的分位数用于划分 LOW / MID / HIGH 三档
+
+REGIME_ENABLED        = True       # False = 完全禁用 regime 过滤
+
+REGIME_WINDOW         = 240        # 计算实现波动率的回溯分钟数（1交易日）
+VOV_WINDOW            = 1200       # 计算 vol of vol 的滚动窗口（分钟，约5交易日）
+
+REGIME_VOV_LOW_PCT    = 33.3         # vov ≤ 此百分位 → LOW  regime
+REGIME_VOV_HIGH_PCT   = 66.6         # vov ≥ 此百分位 → HIGH regime
+
+# 各 regime 下的参数调整（dict key 对应 sigma in ENTRY_SIGMA_LIST 或 'all'）
+# sigma_mult：开仓 z-score 阈值乘数（>1提高开仓门槛）
+# win_mult：滚动窗口倍数（>1使用更长历史，使均值/方差更稳定）
+# open_allowed：是否允许开仓（bool）
+# direction_block：屏蔽特定方向 'sell_near'|'buy_near'|None（不屏蔽）
+REGIME_LOW = {
+    'sigma_mult':      1.0,         # 低波动：正常门槛
+    'win_mult':        1.0,         # 低波动：用更长窗口（稳定估计）
+    'open_allowed':    True,
+    'direction_block': None,        # 两方向均允许
+}
+REGIME_MID = {
+    'sigma_mult':      1.0,         # 中等波动：正常
+    'win_mult':        1.0,
+    'open_allowed':    True,
+    'direction_block': None,
+}
+REGIME_HIGH = {
+    'sigma_mult':      1.5,         # 高波动：提高门槛（×1.5）
+    'win_mult':        0.3,         # 高波动：用更短窗口（适应快速变化）
+    'open_allowed':    True,        # 仍允许开仓，但门槛更高
+    'direction_block': None,        # 如设 'sell_near' 则高波动期屏蔽该方向
+}

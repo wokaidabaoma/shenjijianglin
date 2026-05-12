@@ -1,0 +1,331 @@
+问题一：参数连续性如何指向具体合约结论：
+    参数空间的信号需要两步映射才能指向合约——先从参数偏离定位曲面区域，再用当期F和K反算目标行权价。
+    
+    第一步：参数偏离 → 曲面区域
+    SSVI的三个参数各自控制不同的曲面形状维度：
+            η（eta）：控制wings的整体宽度（vol of vol代理）
+            η_today > η_ref → 整个曲面两翼偏贵 → 目标是卖OTM合约（宽跨两侧）
+
+            ρ（rho）：控制曲面左右不对称（偏度），在标准SSVI中跨期限共享，纯截面
+            ρ_today << ρ_ref → put skew陡峭 → 目标是卖OTM put
+            ρ_today >> ρ_ref → call skew陡峭 → 目标是卖OTM call
+
+            γ（gamma）：控制曲面曲率（θ关于T的幂律指数）
+            γ偏离 → 期限结构斜率异常 → 目标在forward variance层面， ── φ(θ)中的幂律指数，控制微笑形状如何随θ(T)变化
+
+            θ(T)  ── ATM总方差，是每个到期日的输入数据，直接编码期限结构的水平
+
+   
+
+    第二步：曲面区域 → 具体行权价
+    参数偏离确定了目标在曲面上的位置（例如"右翼偏贵"），再结合当期F找到对应的行权价：
+        def parameter_signal_to_contract(params_live, params_ref, F_now, T_M1):
+            
+            # 计算各参数的z-score
+            z_eta = (params_live['eta'] - params_ref['eta']) / ewma_std('eta')
+            z_rho = (params_live['rho'] - params_ref['rho']) / ewma_std('rho')
+            
+            # 参数偏离 → 目标log_moneyness区间
+            if z_eta > 1.5 and abs(z_rho) < 1.0:
+                # 两翼整体偏贵，对称宽跨
+                target_k_call = +0.08   # 约+8% OTM call（对应约0.15 delta）
+                target_k_put  = -0.08   # 约-8% OTM put
+                
+            elif z_rho < -1.5:
+                # put skew陡峭，单独卖OTM put
+                target_k_put  = -0.06
+                target_k_call = None
+                
+            elif z_rho > +1.5:
+                # call skew陡峭（如今天图1的午后）
+                target_k_call = +0.06
+                target_k_put  = None
+            
+            # 从log_moneyness反算行权价
+            # k = ln(K/F) → K = F × exp(k)
+            contracts = {}
+            if target_k_call is not None:
+                K_call_target = F_now * np.exp(target_k_call)
+                # 找最近的实际行权价
+                K_call = nearest_strike(K_call_target, available_strikes_M1)
+                contracts['sell_call'] = K_call
+                
+            if target_k_put is not None:
+                K_put_target = F_now * np.exp(target_k_put)
+                K_put = nearest_strike(K_put_target, available_strikes_M1)
+                contracts['sell_put'] = K_put
+            
+            return contracts
+
+    跳空后坐标轴平移的处理
+    这正是用参数空间而非价格空间的优势所在。跳空后F变了，但η=0.5仍然意味着"在当前F为基准的曲面上，wings比历史正常水平贵50%"。
+    行权价通过K = F_new × exp(k_target)重新计算，自动跟随F平移，不需要任何额外处理：
+        跳空前：F=7600，target_k=+0.08 → K_call = 7600×e^0.08 ≈ 8234
+        跳空后：F=7826，target_k=+0.08 → K_call = 7826×e^0.08 ≈ 8475
+
+        参数信号（"卖+8% OTM call"）完全一致；行权价自动随F更新，无需重构逻辑
+        ··但需检查反算的合约是否准确，且只作为开仓信号。
+
+问题二： 对于市场regime区分的窗口设置：
+    核心思路是用有效样本量代替日历窗口，按信息相关性加权，而非默认所有的市场窗口是fixed
+
+        def get_regime_reference(all_params_history, current_date):
+        # 严格只用当前日期之前的数据
+        hist = all_params_history[all_params_history['date'] < current_date]
+        
+        if len(hist) < 30:
+            # 前30天：历史不足，回退到无条件EWMA
+            return ewma_stats(hist, halflife=15) if len(hist) > 5 else None
+        
+        # 分位数边界来自当前可见历史
+        rv_lo = hist['rv'].quantile(0.33)   # 会随时间漂移，这是正确的
+        rv_hi = hist['rv'].quantile(0.67)
+        
+        today_rv = get_intraday_rv(current_date, window_min=30)
+        
+        # 筛选历史中同regime的天
+        if today_rv < rv_lo:
+            regime_hist = hist[hist['rv'] < rv_lo]
+        elif today_rv < rv_hi:
+            regime_hist = hist[(hist['rv'] >= rv_lo) & (hist['rv'] < rv_hi)]
+        else:
+            regime_hist = hist[hist['rv'] >= rv_hi]
+        
+        # EWMA加权（近期权重更高，halflife=15）
+        return ewma_stats(regime_hist, halflife=15)
+
+        时间点t的计算只用【0, t）的子集。
+
+问题三：分钟数据下做波动率曲面避免未来信息的最优方案：
+    结论：5分钟lag是必要的，但信号效率可以通过"参数更新频率"和"信号触发频率"解耦来提升。
+    
+        参数（曲面形状）：慢变量，5分钟尺度变化不大，可以接受5分钟lag
+        市场IV（点的位置）：快变量，每分钟都在变，需要实时读取
+
+        信号 = 快变量(t) - 慢变量(t-5min) = 当前市场点位置 - 5分钟前的曲面 → 没有未来信息，且信号更新频率是1分钟
+
+
+问题四：换月处理与Forward Variance的滚仓窗口
+    结论：Forward Variance信号应在M0剩余7天时开始切换，用三阶段窗口管理保持信号连续性。
+    
+    断裂一：流动性断裂
+        M0在到期前7天流动性急剧下降
+        σ²_fwd的分母 θ(T₀) 估计误差被放大
+
+    断裂二：信号窗口断裂
+        切换后信号变为 σ²_fwd(T₁, T₂)（原来是 T₀,T₁）
+        两个窗口描述的是不同时段，历史分布不可直接比较，制造两个窗口的历史单独维护
+
+    三阶段滚仓框架
+    def get_forward_variance_signal(today, days_M0, days_M1, days_M2):
+        
+        # ── 阶段一：正常期（M0 > 15天）────────────────────────
+        if days_M0 > 15:
+            fwd_var = compute_fwd_var(T0=days_M0, T1=days_M1)
+            reference = history['fwd_var_M0M1']   # M0-M1历史分布
+            signal_weight = 1.0
+        
+        # ── 阶段二：过渡期（M0 在 7~15天）────────────────────
+        elif days_M0 >= 7:
+            # 同时计算两个forward variance
+            fwd_var_01 = compute_fwd_var(T0=days_M0, T1=days_M1)
+            fwd_var_12 = compute_fwd_var(T0=days_M1, T1=days_M2)
+            
+            # 线性插值权重（M0越少，越依赖M1-M2）
+            w_old = (days_M0 - 7) / (15 - 7)   # M0=15时w_old=1，M0=7时w_old=0
+            w_new = 1 - w_old
+            
+            # 各自用对应的历史分布标准化后加权
+            z_01 = zscore(fwd_var_01, history['fwd_var_M0M1'])
+            z_12 = zscore(fwd_var_12, history['fwd_var_M1M2'])
+            
+            z_composite = w_old * z_01 + w_new * z_12
+            signal_weight = 0.7   # 过渡期信号置信度打折
+            return z_composite, signal_weight
+        
+        # ── 阶段三：切换后（M0 < 7天）────────────────────────
+        else:
+            fwd_var = compute_fwd_var(T0=days_M1, T1=days_M2)
+            reference = history['fwd_var_M1M2']   # 改用M1-M2历史分布
+            # 但M1-M2的历史分布需要单独维护！
+            signal_weight = 1.0
+    
+      
+    这里有一个容易被忽视的实践问题：M0-M1窗口和M1-M2窗口的forward variance分布不同，因为它们代表的时间段的绝对长度不同（约28天 vs 约28天，但在不同时间点）。需要分别维护两套历史：
+  
+   # 每天收盘后更新
+    history['fwd_var_M0M1'].append(compute_fwd_var(M0, M1))
+    history['fwd_var_M1M2'].append(compute_fwd_var(M1, M2))   # 关键：切换时用的z-score来自对应窗口的历史，而非混合历史
+
+    窗口大小对信号的影响
+    Forward variance本质上是对未来一段固定长度时间窗口（约28天）的波动率预期。这个时间窗口本身是稳定的，所以历史分布才"相对稳定"。如果换月后窗口长度发生变化（比如M0-M1是28天，但某月因为节假日是21天），需要对forward variance做时间归一化：
+        # 标准化为固定时间窗口（如28天）
+            def normalize_fwd_var(fwd_var_raw, actual_window_days, target_window_days=28):
+                # 假设波动率过程具有时间尺度不变性
+                # var ∝ T，所以单位时间方差是可比的
+                fwd_var_per_day = fwd_var_raw / actual_window_days
+                return fwd_var_per_day * target_window_days
+
+问题五：RMSE的分类逻辑与信号控制平衡
+    结论：RMSE分类框架的思路正确，但判断标准需要在数学上更严格，特别是"同向残差"的检验方法。
+        def classify_high_rmse(slice_data, params, T, rmse_history):
+            
+            residuals = {}
+            for K in slice_data:
+                k = np.log(K / F)
+                iv_model = ssvi_iv(params, k, T)
+                residuals[K] = slice_data[K]['iv'] - iv_model
+            
+            r_vals = np.array(list(residuals.values()))
+            
+            # ── 特征1：离散度检验 ────────────────────────────────
+            n_large = (np.abs(r_vals) > 0.015).sum()
+            is_concentrated = (n_large == 1)   # 单点异常
+            
+            # ── 特征2：成交量加权残差 ────────────────────────────
+            volumes = np.array([slice_data[K]['volume'] for K in residuals])
+            vol_weighted_rmse = np.sqrt(
+                np.average(r_vals**2, weights=volumes)
+            )
+            # 高成交量支撑的残差更可信
+            is_volume_confirmed = (vol_weighted_rmse > 0.010)
+            
+            # ── 特征3：符号一致性（改用符号检验）────────────────
+            # H0：残差均值=0（随机噪声）
+            # 用t检验，而非all_same_sign
+            from scipy.stats import ttest_1samp
+            t_stat, p_val = ttest_1samp(r_vals, 0)
+            is_systematic = (p_val < 0.05)   # 95%置信度拒绝零假设
+            
+            # ── 特征4：跨期限一致性（关键改进）──────────────────
+            # 如果M0和M1的残差方向相同，更可能是真实市场结构
+            # 如果只有一个期限高RMSE，更可能是数据问题
+            rmse_M0 = compute_rmse(M0_slice)
+            rmse_M1 = compute_rmse(M1_slice)
+            cross_maturity = (rmse_M0 > threshold and rmse_M1 > threshold)
+            
+            # ── 特征5：RMSE历史分位数 ────────────────────────────
+            rmse_pct = percentile_rank(current_rmse, rmse_history)
+            is_extreme = (rmse_pct > 0.90)
+            
+            # ── 分类决策树 ───────────────────────────────────────
+            if is_concentrated and not is_volume_confirmed:
+                return 'noise', 0.0          # 信号权重=0，忽略该分钟
+            
+            elif is_systematic and cross_maturity and is_volume_confirmed:
+                if is_extreme:
+                    return 'structural_opportunity', 1.5  # 放大信号权重
+                else:
+                    return 'structural_normal', 1.0
+            
+            elif is_systematic and not cross_maturity:
+                return 'single_maturity_distortion', 0.5  # 半信半疑
+            
+            elif is_extreme and is_systematic and (t_stat > 0):
+                # 所有点残差均正（曲面系统性低估市场价格）
+                return 'potential_regime_shift', 0.3  # 保守对待
+            
+            return 'ambiguous', 0.5
+        RMSE与信号权重的关系
+        正确的逻辑不是RMSE高就关掉信号，而是用RMSE决定信号权重：
+        pythondef signal_with_rmse_weight(richness, rmse_classification):
+            base_signal = richness
+            
+            weight_map = {
+                'noise':                      0.0,    # 完全忽略
+                'structural_opportunity':     1.5,    # 放大（高RMSE+成交量确认）
+                'structural_normal':          1.0,    # 正常
+                'single_maturity_distortion': 0.5,    # 折扣
+                'potential_regime_shift':     0.3,    # 保守
+                'ambiguous':                  0.5,
+            }
+            
+            weight = weight_map.get(rmse_classification, 0.5)
+            return base_signal * weight
+        数学合理性
+        这个设计的数学基础是：
+        E[PnL | richness, classification] 
+        = richness × P(reversion | classification) - adverse_move × P(expansion | classification)
+
+        P(reversion | structural_opportunity) >> P(reversion | noise)
+        → 同样的richness，structural_opportunity的期望PnL更高
+        → 应该给更大权重
+
+-----------------------------------------------------------------------------------------------------------------
+每日收盘后（T-1）
+  ├─ 用M0+M1数据联合拟合SSVI → 存储 (ρ, η, γ)
+  ├─ 计算 σ²_fwd(M0, M1) → 存储
+  ├─ 更新参数历史（按regime分层）
+  └─ 判断明日是否在事件窗口内
+
+T日开盘（等待30分钟稳定期）
+  │
+  ├─ 检测跳空幅度
+  │    │
+  │    ├─ 跳空 > 2.5%：
+  │    │     新信号门槛 × 1.5，已有持仓进入重新评估流程
+  │    │
+  │    └─ 正常：标准流程
+
+T日每5分钟（参数更新循环）
+  ├─ fit_ssvi(M0_data_t, M1_data_t) → params_cache[t]
+  └─ 存储，等5分钟后被信号评估使用
+
+T日每1分钟（信号评估循环）
+  ├─ Step1: 取 params_cache[t-5min] 作为参照
+  ├─ Step2: 计算实时 σ²_fwd(t_now)
+  │         z_fwd = (σ²_fwd_now - ewma_ref) / ewma_std  [按regime条件化]
+  ├─ Step3: 计算参数z-score
+  │         z_eta = (η_now - η_ref) / ewma_std_η
+  │         z_rho = (ρ_now - ρ_ref) / ewma_std_ρ
+  ├─ Step4: 计算各行权价richness（用t-5min参数 + t现价）
+  ├─ Step5: RMSE分类 → 信号权重
+  ├─ Step6: 综合信号
+  │         signal_score = (0.4×z_fwd + 0.3×z_eta + 0.3×z_richness) × rmse_weight
+  └─ Step7: 确定目标合约 + 仓位大小
+
+对于仓位的调整
+    Kelly最优仓位 = edge / odds²
+
+    edge = richness（期望回报，越大越好）
+    odds = adverse_move（潜在亏损，越小越好）
+
+    当 richness 大 但 adverse_move 也大（高波环境）：
+    仓位 = 大/大 → 适中
+
+    当 richness 大 且 adverse_move 小（低波环境下的偏离）：
+    仓位 = 大/小 → 最大仓位
+
+    当 richness 小 但 adverse_move 极小：
+    仓位 = 小/极小 → 中等仓位
+
+    RMSE分类框架让策略在noise型高RMSE时保护资金，在structural型高RMSE时放大仓位，这个不对称性本身就是alpha的来源——大多数竞争者在高RMSE时选择退出，这个策略在识别出structural信号后选择加仓，获得了额外的流动性溢价。
+
+
+信号的分层逻辑总结：
+    forward variance σ²_fwd：σ²_fwd = [θ(T₁)·T₁ - θ(T₀)·T₀] / (T₁ - T₀)
+        "M0到M1这段时间的波动率定价是否合理？"是跨期限的（时间维度）。直接对应日历价差的交易标的
+
+    SSVI参数（η, ρ, γ）：三步，先gamma找粗略位置
+        "当前哪个行权价区域偏贵？"，是跨行权价的（截面维度）。决定在哪个strike上
+        驱动日历价差的具体腿应该偏向ATM还是OTM
+        φ(θ) = η / θ^γ
+
+        γ偏高 → 短期微笑远比长期陡峭（wings随T衰减快）
+                → M0的OTM期权相对M1被高估
+                → 做空M0两翼、做多M1两翼
+
+        γ偏低 → 短期微笑接近长期（wings随T几乎不衰减）
+                → M0的OTM期权相对M1被低估
+                → 反向操作
+
+
+        ρ, η（截面维度）：
+        → 在选定的到期日内，哪个具体strike偏离最大
+        → 最终行权价的精确定位
+
+    RMSE：
+       "当前拟合的曲线可信度有多高？"是对信号本身的质量评估，决定信号的置信程度
+
+
+

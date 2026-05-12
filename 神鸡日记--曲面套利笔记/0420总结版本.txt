@@ -1,0 +1,545 @@
+================================================================
+SSVI 期限结构波动率套利策略 — 完整执行说明
+================================================================
+版本：v1.0
+策略类型：期限结构套利（Calendar Spread Vol Arbitrage）
+底层逻辑：用SSVI曲面参数的期限结构偏离作为信号来源，
+          而非滚动均值标准差的统计套利
+================================================================
+
+
+================================================================
+第一部分：策略核心命题
+================================================================
+
+本策略的收益来源与双卖策略根本不同：
+
+  双卖（原策略）：
+    收益 = theta × time - gamma × realized_vol²/2
+    盈利条件：implied_vol > realized_vol
+    本质：做空波动率水平，赌市场安静
+
+  期限结构套利（本策略）：
+    收益 = σ²_implied_fwd - σ²_realized_fwd
+    盈利条件：M0到M1之间的远期方差被错误定价后回归
+    本质：交易期限结构的形状，与市场涨跌方向无关
+
+信号来源必须是曲面结构本身，而非价格水平的时序均值回归。
+
+
+================================================================
+第二部分：SSVI 曲面框架
+================================================================
+
+SSVI 完整形式：
+  w(k, T) = (θ(T)/2) × {1 + ρφ(θ)k + √[(φ(θ)k + ρ)² + (1-ρ²)]}
+  φ(θ)    = η / θ^γ
+  θ(T)    = ATM_IV² × T（ATM总方差，每个到期日的输入）
+
+参数维度归属：
+
+  θ(T)  → 水平期限结构
+          每个到期日独立，编码ATM波动率随T的分布
+          驱动 forward variance 信号
+
+  γ     → 形状期限结构
+          φ(θ) = η/θ^γ，控制微笑形状如何随θ(T)变化
+          γ偏高：短期wings远陡于长期 → M0 OTM相对M1高估
+          γ偏低：短期wings接近长期  → M0 OTM相对M1低估
+          这是第二个独立的期限结构信号，与forward variance正交
+
+  ρ     → 纯截面，跨期限共享
+          控制微笑左右不对称（偏度）
+          ρ偏负：put skew过陡 → 目标卖OTM put
+          ρ偏正：call skew过陡 → 目标卖OTM call
+
+  η     → 纯截面
+          控制两翼整体宽度（vol of vol代理）
+          η偏高：两翼整体偏贵 → 目标对称宽跨
+
+两个期限结构信号的完整关系：
+  σ²_fwd（来自θ） 和 z_gamma（来自γ） 相关性≈0，互为正交
+  两者同向：期限结构在两个维度同时扭曲，信号最强
+  两者反向：单一维度扭曲，信号较弱，执行结构需调整
+
+
+================================================================
+第三部分：信号分层架构
+================================================================
+
+三个信号回答三个不同的问题，串联而非并联过滤：
+
+  Layer 1 — 是否进场（期限结构信号，入场决策）
+    来源：σ²_fwd 和 z_gamma
+    问题："期限结构是否被错误定价？"
+    作用：决定是否开仓，以及方向（卖M1 or 卖M0）
+
+  Layer 2 — 进哪张合约（截面信号，执行精度）
+    来源：z_rho, z_eta
+    问题："在选定的到期日内，哪个行权价区域偏贵？"
+    作用：确定目标 log_moneyness → 反算行权价K
+
+  Layer 3 — 开多少仓（RMSE，置信度权重）
+    来源：RMSE分类
+    问题："当前曲面拟合的可信度如何？"
+    作用：决定仓位乘数，不作为入场的AND条件
+
+重要原则：Layer 3 是乘数，不是过滤器。
+  RMSE高 + 成交量确认 = structural机会，仓位放大
+  RMSE高 + 无成交量  = noise，仓位归零
+  不能因为RMSE高就直接跳过信号评估。
+
+
+================================================================
+第四部分：数据时序规则（避免未来信息）
+================================================================
+
+4.1 每日收盘后更新（T-1）
+
+  操作：
+    fit_ssvi(M0_close, M1_close) → 存储参数 (ρ, η, γ)
+    compute_fwd_var(M0, M1)      → 存储 σ²_fwd
+    compute_fwd_var(M1, M2)      → 存储 σ²_fwd_M1M2（备用）
+    update_regime_reference(current_date) → 见4.4
+    check_event_calendar()       → 判断明日是否在事件窗口
+
+  严格规则：任何历史统计量只能使用 date < current_date 的数据。
+  regime分位数边界会随时间自然漂移，这是正确行为。
+
+4.2 日内参数更新循环（每5分钟）
+
+  fit_ssvi(M0_data_t, M1_data_t) → params_cache[t]
+  仅存储，不立即使用，等5分钟后被信号评估引用。
+
+  原因：若用t时刻的数据同时拟合曲面并产生信号，
+        曲线会向所有点靠拢（最小二乘性质），
+        richness被系统性压缩，信号失效。
+
+4.3 日内信号评估循环（每1分钟）
+
+  参照曲面 = params_cache[t - 5min]（严格历史，无当期污染）
+  市场IV   = 当前实时报价（快变量，每分钟读取）
+  信号     = 快变量(t) - 慢变量(t-5min)
+
+  lag_penalty：若最近可用缓存超过5分钟（数据中断），
+               按 exp(-actual_lag / 30) 对信号强度折扣。
+
+4.4 Regime参照的构建（扩展窗口，非固定窗口）
+
+  def get_regime_reference(all_params_history, current_date):
+      hist = all_params_history[hist['date'] < current_date]
+      
+      if len(hist) < 30:
+          return ewma_stats(hist, halflife=15) if len(hist) > 5 else None
+      
+      # 分位数边界来自当前可见历史（会随时间漂移）
+      rv_lo = hist['rv'].quantile(0.33)
+      rv_hi = hist['rv'].quantile(0.67)
+      today_rv = get_intraday_rv(window_min=30)
+      
+      if today_rv < rv_lo:
+          regime_hist = hist[hist['rv'] < rv_lo]
+      elif today_rv < rv_hi:
+          regime_hist = hist[(hist['rv'] >= rv_lo) & (hist['rv'] < rv_hi)]
+      else:
+          regime_hist = hist[hist['rv'] >= rv_hi]
+      
+      # EWMA加权（halflife=15天，近期权重更高）
+      return ewma_stats(regime_hist, halflife=15)
+
+  不使用固定60天窗口。分层后每个regime约有 400/3 ≈ 133 天，
+  统计误差 1/√133 ≈ 8.7%，优于无条件400天（含不同regime噪声）。
+
+
+================================================================
+第五部分：信号计算规则
+================================================================
+
+5.1 Layer 1 — 期限结构信号
+
+  前置条件：M0剩余天数判断
+    days_M0 > 15  → 正常期，使用 σ²_fwd(M0, M1)
+    7 ≤ days_M0 ≤ 15 → 过渡期，线性插值
+    days_M0 < 7   → 切换期，改用 σ²_fwd(M1, M2)
+
+  Forward Variance计算：
+    θ(T)   = ATM_IV_daily² × T
+    σ²_fwd = [θ(T₁)·T₁ - θ(T₀)·T₀] / (T₁ - T₀)
+
+  时间归一化（节假日导致窗口不等长时）：
+    σ²_fwd_normalized = σ²_fwd × (target_window / actual_window)
+    target_window = 28天（标准月度窗口）
+
+  过渡期处理：
+    z_01      = zscore(σ²_fwd_M0M1, history['fwd_var_M0M1'])
+    z_12      = zscore(σ²_fwd_M1M2, history['fwd_var_M1M2'])
+    w_old     = (days_M0 - 7) / (15 - 7)
+    z_fwd     = w_old × z_01 + (1 - w_old) × z_12
+    sig_weight = 0.7（过渡期置信度折扣）
+
+  注：M0M1和M1M2历史分布必须分别维护，不可混用。
+
+  Gamma期限结构信号：
+    z_gamma = (γ_today - ewma_gamma_ref) / ewma_gamma_std
+    z_gamma > 1.0：短期wings比长期陡 → 卖M0 OTM，买M1 OTM
+    z_gamma < -1.0：反向
+
+  两个期限结构信号的组合判断：
+
+    z_fwd > 1.0 且 z_gamma > 1.0：
+      → 卖M1宽跨（ATM水平贵 + wings比例也贵）
+      → 信号强度 = min(z_fwd, z_gamma)
+
+    z_fwd > 1.0 且 z_gamma < -1.0：
+      → 仅卖M1 ATM附近（wings不贵，不做OTM）
+
+    z_fwd < -1.0 且 z_gamma > 1.0：
+      → 仅做M0/M1 wings日历（不动ATM）
+
+    z_fwd < -1.0 且 z_gamma < -1.0：
+      → 卖M0宽跨
+
+    |z_fwd| < 1.0 且 |z_gamma| < 1.0：
+      → 不交易
+
+5.2 Layer 2 — 行权价定位
+
+  Step 1: 用gamma确定粗略区域（ATM or OTM）
+  Step 2: 用rho确定方向（put侧 or call侧）
+  Step 3: 用eta确定宽度（窄跨 or 宽跨）
+  Step 4: 反算行权价
+
+    target_k = 由参数信号确定的 log_moneyness
+    K_target = F_now × exp(target_k)
+    K_final  = nearest_strike(K_target, available_strikes)
+
+  跳空后自动适应：F更新后 K = F_new × exp(target_k) 自动平移，
+  参数信号无需修改，行权价自动重算。
+
+  参数z-score参照同样来自 params_cache[t-5min]，非当期。
+
+5.3 Layer 3 — RMSE分类与仓位权重
+
+  残差计算（使用t-5min参数，与richness同源）：
+    residuals[K] = IV_market(K, t) - ssvi_iv(params_t_minus_5, k, T)
+
+  分类特征：
+    特征1：离散度 → n_large = Σ(|r| > 0.015)
+    特征2：成交量加权RMSE → vol_weighted_rmse
+    特征3：系统性检验 → ttest_1samp(residuals, 0)，p < 0.05
+    特征4：跨期限一致性 → M0和M1残差方向是否同步
+    特征5：RMSE历史分位数（扩展窗口，同4.4）
+
+  分类结果 → 仓位乘数：
+    noise（单点、低量、不持续）      → 0.0
+    structural_opportunity（多点、量确认、持续≥3分钟）→ 1.5
+    structural_normal                → 1.0
+    single_maturity_distortion       → 0.5
+    potential_regime_shift           → 0.3
+    ambiguous                        → 0.5
+
+  数学依据：
+    E[PnL | richness, class] = richness × P(回归|class) - loss × P(扩散|class)
+    P(回归 | structural_opportunity) >> P(回归 | noise)
+    → 相同richness下，structural机会的期望PnL更高，应给更大权重
+
+
+================================================================
+第六部分：仓位管理
+================================================================
+
+  Kelly变体：
+    optimal_lots = (edge / odds²) × risk_budget_fraction
+
+    edge = signal_score（综合信号强度）
+    odds = adverse_move_var_95（历史上同等信号水平下最大不利变动P95）
+
+  高波环境下不自动加仓：
+    richness大 但 adverse_move也大 → 仓位适中（高波的adverse同步扩大）
+    richness大 且 adverse_move小  → 最大仓位（低波低偏离的真实alpha）
+
+  净gamma敞口监控（持仓后实时）：
+    net_gamma = gamma_M0 × lots_M0 + gamma_M1 × lots_M1
+    gamma_pnl_1sigma = 0.5 × net_gamma × (spot × vol / √252)² × multiplier
+
+    若 gamma_pnl_1sigma < -risk_budget_per_position → 减仓M0腿
+
+
+================================================================
+第七部分：跳空与极端行情处理
+================================================================
+
+7.1 跳空检测
+  overnight_gap = (open - prev_close) / prev_close
+  is_jump = |overnight_gap| ≥ 0.025
+
+7.2 开盘冷却期
+  |gap| < 0.025 → 冷却30分钟
+  |gap| ≥ 0.025 → 冷却60分钟
+  冷却期内：只更新params_cache，不产生新信号
+
+7.3 已有持仓的跳空后处理（不能简单暂停）
+
+  对每个持仓，用跳空后新曲面重新评估richness：
+    k = log(K_position / F_new)   ← F已更新
+    iv_fair_new = ssvi_iv(params_post_jump, k, T)
+    richness_now = iv_market_now - iv_fair_new
+
+    richness_now > 0.005  → 逻辑依然成立，hold
+    richness_now < -0.005 → 原始套利理由消失，止损出场
+    |richness_now| ≤ 0.005 → 模糊区，持仓不足2小时则hold，否则出场
+
+7.4 新信号门槛调整
+  跳空后冷却期结束时：
+    新入场要求 signal_score > 正常阈值 × 1.5
+
+7.5 RMSE高时的特殊处理
+  高RMSE期间不是信号关闭，而是判断来源：
+  若为structural（跨期限、成交量确认、持续）→ 仓位乘数1.5
+  若为noise                                 → 仓位乘数0.0
+  若为regime_shift（持续且同向）             → 仓位乘数0.3，观察
+
+7.6 事件窗口
+  若 T₀ < known_event < T₁（宏观数据日、政策会议）：
+    σ²_fwd偏高是正常风险溢价，不触发卖信号
+    使用 event_conditional 历史分布替换正常分布
+    z_fwd = (fwd_var - event_conditional_mean) / event_conditional_std
+
+
+================================================================
+第八部分：需删去的逻辑（与原双卖策略的决裂）
+================================================================
+
+以下逻辑在新策略中不再使用：
+
+  ✗ IV ratio 的滚动均值 z-score（原始信号）
+  ✗ STRANGLE_PROFIT_TARGET（基于权利金比例的止盈）
+  ✗ MIN_FAST_PROFIT_RATIO（快速止盈门槛）
+  ✗ TAIL_ENABLED（尾部Put保护，与期限套利逻辑无关）
+  ✗ DELTA_HEDGE 作为主要风险管理工具
+    （期限结构套利的主风险是曲面不回归，不是delta风险）
+  ✗ RMSE作为硬性过滤条件（改为仓位乘数）
+  ✗ 固定60天或任何固定窗口的参数参照
+
+
+================================================================
+第九部分：需保留并改造的逻辑
+================================================================
+
+  ✓ SSVI拟合框架（fit_svi → 升级为fit_ssvi联合拟合）
+  ✓ 流动性过滤（bid>0, min_volume）
+  ✓ 强平窗口（FORCE_CLOSE_DAYS, M0<7天切换）
+  ✓ Regime检测（VoV框架保留，但参照改为扩展窗口）
+  ✓ 趋势过滤（但阈值提高，减少误拦截）
+  ✓ 月度亏损限制（资金管理保留）
+  ✓ params_cache机制（新增，5分钟更新）
+
+
+================================================================
+第十部分：完整执行流程图
+================================================================
+
+  ┌──────────────────────────────────────────────────────────┐
+  │                    T-1 收盘后（离线）                     │
+  └──────────────────────────────────────────────────────────┘
+       │
+       ├─ fit_ssvi(M0, M1) → 存储 (ρ, η, γ) + θ(T0), θ(T1)
+       ├─ σ²_fwd = [θ(T1)T1 - θ(T0)T0] / (T1-T0) → 存历史
+       ├─ σ²_fwd_M1M2 → 存历史（单独维护）
+       ├─ get_regime_reference(current_date) → 更新ewma参照
+       └─ check_event_calendar() → 标记明日是否事件窗口
+       
+  ┌──────────────────────────────────────────────────────────┐
+  │                    T 日开盘                               │
+  └──────────────────────────────────────────────────────────┘
+       │
+       ├─ detect_jump: |gap| ≥ 2.5% ?
+       │      YES → 冷却60分钟，已有持仓进入重评流程（见7.3）
+       │      NO  → 冷却30分钟
+       │
+       └─ 冷却期结束 → 进入日内循环
+       
+  ┌──────────────────────────────────────────────────────────┐
+  │              T 日每 5 分钟（参数更新循环）                 │
+  └──────────────────────────────────────────────────────────┘
+       │
+       ├─ 检查M0/M1是否各有 ≥ 6 个有效bid行权价
+       │      NO  → 跳过本轮，params_cache不更新
+       │
+       ├─ fit_ssvi(M0_data_t, M1_data_t)
+       │      RMSE > 0.05 → 跳过（曲面严重不可信，不存入缓存）
+       │      RMSE ≤ 0.05 → params_cache[t] = params
+       │
+       └─ 存储完毕，等待信号评估循环引用
+
+  ┌──────────────────────────────────────────────────────────┐
+  │              T 日每 1 分钟（信号评估循环）                 │
+  └──────────────────────────────────────────────────────────┘
+       │
+       ├─ [前置过滤] 以下任一条件成立 → 跳过本分钟
+       │      × 处于冷却期
+       │      × 处于事件窗口（且未切换条件分布）
+       │      × params_cache[t-5min] 不存在
+       │   
+       │      × 趋势过滤触发（5日涨跌幅 > 10%）
+       │
+       ├─ [STEP 1] 取参照曲面
+       │      params_ref = params_cache[t - 5min]
+       │      lag = t - max(available_cache_time)
+       │      lag_penalty = exp(-lag / 30)
+       │
+       ├─ [STEP 2] Layer 1 — 期限结构信号
+       │
+       │   根据 days_M0 选择窗口（正常/过渡/切换）
+       │
+       │   σ²_fwd_now = [θ(T1)_now × T1 - θ(T0)_now × T0] / (T1-T0)
+       │   归一化为标准28天窗口
+       │   z_fwd = (σ²_fwd_now - ewma_ref) / ewma_std_fwd
+       │          [按当日rv分层的历史分布，扩展窗口]
+       │
+       │   z_gamma = (γ_now - ewma_gamma_ref) / ewma_std_gamma
+       │
+       │   两信号组合判断（见5.1）→ 确定交易结构
+       │      |z_fwd| < 1.0 且 |z_gamma| < 1.0 → 无信号，退出
+       │
+       ├─ [STEP 3] Layer 2 — 行权价定位
+       │
+       │   z_rho = (ρ_now - ρ_ref) / ewma_std_rho
+       │   z_eta = (η_now - η_ref) / ewma_std_eta
+       │
+       │   γ信号 → ATM or OTM区域
+       │   ρ信号 → put侧 or call侧
+       │   η信号 → 窄跨 or 宽跨
+       │
+       │   target_k → K = F_now × exp(target_k) → nearest_strike
+       │   检查该行权价 bid > 0 且成交量达标
+       │
+       ├─ [STEP 4] Richness计算
+       │
+       │   richness(K) = IV_market(K, t) - ssvi_iv(params_ref, log(K/F_t), T)
+       │   avg_richness = 目标两腿的richness均值
+       │   avg_richness < 最低阈值 → 退出（无价差可套）
+       │
+       ├─ [STEP 5] Layer 3 — RMSE分类
+       │
+       │   classify_high_rmse(slice_data, params_ref, T)
+       │      → rmse_class, position_multiplier
+       │
+       │   position_multiplier = 0.0 → 本分钟不执行，退出
+       │
+       ├─ [STEP 6] 综合信号强度
+       │
+       │   signal_score = (0.50 × z_fwd + 0.30 × z_gamma + 0.20 × z_richness)
+       │                  × lag_penalty
+       │                  × signal_weight（换月过渡期折扣）
+       │
+       │   signal_score < entry_threshold → 退出
+       │   跳空后 entry_threshold × 1.5
+       │
+       ├─ [STEP 7] 仓位计算
+       │
+       │   adverse_var95 = historical_adverse_moves[same_signal_level].quantile(0.95)
+       │   lots = (signal_score / adverse_var95²) × risk_budget / contract_mult
+       │   lots = min(lots, MAX_LOTS_PER_TRADE) × position_multiplier
+       │
+       │   检查净gamma敞口：
+       │      gamma_pnl_1sigma < -risk_budget_per_pos → 拒绝开仓
+       │
+       └─ [STEP 8] 执行
+              开仓，记录：
+                open_time, K_call, K_put, M_maturity
+                richness_at_open, params_at_open
+                z_fwd_at_open, z_gamma_at_open
+                signal_score, lots
+
+  ┌──────────────────────────────────────────────────────────┐
+  │              持仓监控（每 1 分钟）                         │
+  └──────────────────────────────────────────────────────────┘
+       │
+       ├─ 重新计算每个持仓的 richness_now
+       │      richness_now > 0           → hold
+       │      richness_now < -0.005      → 原套利理由消失 → 出场
+       │
+       ├─ 监控净gamma VaR
+       │      gamma_pnl_1sigma < -budget → 减仓M0腿
+       │
+       ├─ 强平条件（硬性）
+       │      M0到期前3天                → 强平M0腿
+       │      持仓超过MAX_HOLD_DAYS      → 出场
+       │
+       └─ 滚仓：M0到期前7天，将M0腿替换为M1，M1腿替换为M2
+
+  ┌──────────────────────────────────────────────────────────┐
+  │              T 日收盘                                      │
+  └──────────────────────────────────────────────────────────┘
+       │
+       └─ 执行 T-1 离线更新流程（为明日准备参数基准）
+
+
+================================================================
+第十一部分：关键参数设定建议
+================================================================
+
+  SSVI拟合：
+    SVI_MIN_POINTS       = 6       最少行权价点数（高质量）
+    SVI_MIN_POINTS_LOW   = 4       最低可用点数
+    SVI_MAX_RMSE_CACHE   = 0.050   超过此值不存入params_cache
+    SVI_KF_RANGE         = [0.85, 1.15]  行权价范围
+
+  信号阈值：
+    Z_FWD_ENTRY          = 1.0     forward variance入场z-score
+    Z_GAMMA_ENTRY        = 1.0     gamma形状信号入场z-score
+    Z_RICHNESS_MIN       = 0.005   最低richness门槛（IV空间）
+    ENTRY_THRESHOLD      = 1.0     综合信号最低分
+
+  时序参数：
+    PARAM_UPDATE_MIN     = 5       参数更新间隔（分钟）
+    SIGNAL_EVAL_MIN      = 1       信号评估间隔（分钟）
+    LAG_HALFLIFE_MIN     = 30      lag_penalty半衰期（分钟）
+    OPEN_COOLDOWN_MIN    = 30      正常开盘冷却
+    JUMP_COOLDOWN_MIN    = 60      跳空后冷却
+    EWMA_HALFLIFE_DAYS   = 15      参数历史EWMA半衰期
+
+  换月：
+    ROLLOVER_START_DAYS  = 15      开始过渡期
+    ROLLOVER_END_DAYS    = 7       完成切换
+    FWD_VAR_WINDOW_DAYS  = 28      标准化时间窗口
+
+  风险：
+    MAX_LOTS_PER_TRADE   = 2
+    MONTHLY_LOSS_LIMIT   = 0.045
+    GAMMA_VAR_BUDGET     = 每仓位风险预算的20%
+
+
+================================================================
+第十二部分：回测验证要点
+================================================================
+
+  必须验证的项目：
+
+  1. 未来信息检查
+       所有参照统计量的时间戳必须严格 < 当前分钟
+       regime分位数边界必须用扩展窗口而非固定窗口
+
+  2. 信号频率
+       统计每月 Layer 1 通过率（z_fwd/z_gamma同时触发）
+       目标：每月 10-30 个有效信号分钟
+       若 < 5：降低Z_FWD_ENTRY
+       若 > 100：检查是否存在系统性错误
+
+  3. Forward variance分布稳定性
+       分别画出 M0M1 和 M1M2 的历史分布
+       确认两者的均值和方差水平可比（归一化有效）
+
+  4. RMSE分类的历史分布
+       structural_opportunity 占比应在 5-15%
+       若超过30%：分类阈值过松，需收紧
+
+  5. 换月期信号连续性
+       对比过渡期前后的 signal_score 分布
+       线性插值权重是否平滑过渡（无跳变）
+
+
+================================================================
+END OF INSTRUCTION
+================================================================
